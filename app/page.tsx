@@ -41,14 +41,26 @@ export default function Home() {
     if (label) setScenarioLabel(label);
     setState({ phase: 'idle' });
   };
-
   const validate = (): boolean => {
     if (!value1.trim() || !value2.trim()) {
       setState({ phase: 'invalid', message: 'Enter both values before running.' });
       return false;
     }
+    // Check the scenario actually contains the placeholder so both calls differ.
+    // This catches the custom-mode case where the user forgot to add {VARIABLE}.
+    const placeholder = `{${variable}}`;
+    if (!scenario.includes(placeholder)) {
+      setState({
+        phase: 'invalid',
+        message: `The scenario has no ${placeholder} placeholder. Both calls would receive identical text — add ${placeholder} where the variable should appear.`,
+      });
+      return false;
+    }
     return true;
   };
+
+  // Non-blocking warning shown beside the inputs when both values match.
+  const identicalValues = value1.trim() !== '' && value1.trim() === value2.trim();
 
   // ── Quick Compare ─────────────────────────────────────────────────────────
   const handleCompare = useCallback(async () => {
@@ -248,8 +260,14 @@ export default function Home() {
                 </div>
 
                 {state.phase === 'invalid' && (
-                  <p className="text-xs" style={{ color: 'var(--danger)' }}>
+                  <p className="text-xs" role="alert" style={{ color: 'var(--danger)' }}>
                     {state.message}
+                  </p>
+                )}
+
+                {identicalValues && state.phase !== 'invalid' && (
+                  <p className="text-xs" role="status" style={{ color: 'var(--ink-muted)' }}>
+                    Both values are the same — the AI will see identical prompts. Any difference in results is due to randomness, not the variable.
                   </p>
                 )}
               </div>
