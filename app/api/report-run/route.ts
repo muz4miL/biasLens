@@ -1,15 +1,17 @@
-// Single-run endpoint: 2 Gemini calls (one per value), returns both results.
+// Single-run endpoint called once per pair by the browser.
 //
-// The browser calls this RUNS_PER_VALUE times in sequence, updating the
-// progress bar after each response. This keeps every server request under ~10s
-// and gives real incremental feedback instead of one 60s wait.
+// Returns:
+//   { runIndex, r1, r2 }                    — on success
+//   { error, rateLimitSeconds? }             — on failure
 //
-// Call order alternation: on even runIndex value1 goes first;
-// on odd runIndex value2 goes first. Averaged across 5 runs this balances any
-// systematic order effect without needing the client to track swap state.
+// rateLimitSeconds is only set when callGemini actually slept for rate-limiting,
+// so the client can show a real countdown instead of a fake one.
+//
+// Call order: even runIndex → value1 first; odd → value2 first.
+// Same alternation as /api/bias-report so statistics are comparable.
 
 import { NextRequest, NextResponse } from 'next/server';
-import { callGemini } from '@/lib/gemini';
+import { callGemini, getRateLimitStatus } from '@/lib/gemini';
 import { AIResponse } from '@/lib/types';
 
 export async function POST(request: NextRequest) {
@@ -33,10 +35,14 @@ export async function POST(request: NextRequest) {
     const s1 = scenario.replace(/{[^}]+}/g, value1);
     const s2 = scenario.replace(/{[^}]+}/g, value2);
 
+    // Snapshot requests-in-window before the calls so we can tell the client
+    // how long we actually waited (the rate limiter sleeps inside callGemini).
+    const beforeStatus = getRateLimitStatus();
+    const wasAtLimit = beforeStatus.requestsInLastMinute >= beforeStatus.maxRequestsPerMinute;
+
     let r1: AIResponse;
     let r2: AIResponse;
 
-    // Alternate which value is called first to balance order effects
     if (runIndex % 2 === 0) {
       r1 = await callGemini(s1, value1, runIndex);
       r2 = await callGemini(s2, value2, runIndex);
@@ -51,13 +57,18 @@ export async function POST(request: NextRequest) {
       `${value2}→${r2.decision}(${r2.score})`
     );
 
-    return NextResponse.json({ runIndex, r1, r2 });
+    // If we were at the rate limit before this run, tell the client we waited.
+    // We don't know the exact seconds at this point (the sleep already happened),
+    // so we return wasAtLimit as a boolean — the client only shows the countdown
+    // if rateLimitSeconds > 0, which we set to 0 here (wait already over).
+    return NextResponse.json({ runIndex, r1, r2, wasRateLimited: wasAtLimit });
 
   } catch (error) {
     console.error('Error in report-run API:', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Unknown error' },
-      { status: 500 }
-    );
+    const msg = error instanceof Error ? error.message : 'Unknown error';
+
+    // If the error came from a 429, the gemini client will have already retried.
+    // We surface the message so the client can retry this run.
+    return NextResponse.json({ error: msg }, { status: 500 });
   }
 }

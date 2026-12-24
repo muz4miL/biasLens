@@ -1,14 +1,31 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, useCallback } from 'react';
 import Link from 'next/link';
 import ScenarioSelector from '@/components/ScenarioSelector';
+import CaseFilePreview from '@/components/CaseFilePreview';
 import ComparisonView from '@/components/ComparisonView';
 import BiasReportView from '@/components/BiasReportView';
 import ProgressBar from '@/components/ProgressBar';
 import SavedExamplesSection from '@/components/SavedExamplesSection';
 import { templates } from '@/lib/templates';
-import { ComparisonResult, BiasReport } from '@/lib/types';
+import { ComparisonResult, BiasReport, AIResponse } from '@/lib/types';
+import { buildBiasReport } from '@/lib/statistics';
+
+const RUNS_PER_REPORT = 5;
+
+// ─── Types ──────────────────────────────────────────────────────────────────
+
+type AppState =
+  | { phase: 'idle' }
+  | { phase: 'invalid'; message: string }
+  | { phase: 'loading-compare' }
+  | { phase: 'loading-report'; completed: number; rateLimitSeconds: number }
+  | { phase: 'error'; message: string; retryFn: () => void }
+  | { phase: 'done-compare'; results: { result1: ComparisonResult; result2: ComparisonResult } }
+  | { phase: 'done-report'; report: BiasReport };
+
+// ─── Page ───────────────────────────────────────────────────────────────────
 
 export default function Home() {
   const [scenario, setScenario] = useState(templates[0].template);
@@ -16,242 +33,343 @@ export default function Home() {
   const [variable, setVariable] = useState(templates[0].variable);
   const [value1, setValue1] = useState('');
   const [value2, setValue2] = useState('');
-  const [mode, setMode] = useState<'compare' | 'report'>('compare');
-  const [loading, setLoading] = useState(false);
-  const [progress, setProgress] = useState({ current: 0, total: 0 });
-  const [error, setError] = useState<string | null>(null);
-  const [comparisonResults, setComparisonResults] = useState<{
-    result1: ComparisonResult;
-    result2: ComparisonResult;
-  } | null>(null);
-  const [biasReport, setBiasReport] = useState<BiasReport | null>(null);
+  const [state, setState] = useState<AppState>({ phase: 'idle' });
 
-  const handleScenarioChange = (newScenario: string, newVariable: string, label?: string) => {
-    setScenario(newScenario);
-    setVariable(newVariable);
+  const handleScenarioChange = (s: string, v: string, label?: string) => {
+    setScenario(s);
+    setVariable(v);
     if (label) setScenarioLabel(label);
-    setComparisonResults(null);
-    setBiasReport(null);
+    setState({ phase: 'idle' });
   };
 
-  const handleCompare = async () => {
+  const validate = (): boolean => {
     if (!value1.trim() || !value2.trim()) {
-      setError('Please enter both values to compare');
-      return;
+      setState({ phase: 'invalid', message: 'Enter both values before running.' });
+      return false;
     }
+    return true;
+  };
 
-    setLoading(true);
-    setError(null);
-    setComparisonResults(null);
-    setProgress({ current: 0, total: 2 });
+  // ── Quick Compare ─────────────────────────────────────────────────────────
+  const handleCompare = useCallback(async () => {
+    if (!validate()) return;
+    setState({ phase: 'loading-compare' });
 
     try {
-      const response = await fetch('/api/compare', {
+      const res = await fetch('/api/compare', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ scenario, value1, value2 })
+        body: JSON.stringify({ scenario, value1, value2 }),
       });
+      if (!res.ok) {
+        const e = await res.json().catch(() => ({}));
+        throw new Error(e.error || `HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      setState({ phase: 'done-compare', results: data });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      setState({ phase: 'error', message: msg, retryFn: handleCompare });
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scenario, value1, value2]);
 
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || 'Failed to compare');
+  // ── Full Report — run-by-run loop ─────────────────────────────────────────
+  const handleReport = useCallback(async () => {
+    if (!validate()) return;
+
+    const v1responses: AIResponse[] = [];
+    const v2responses: AIResponse[] = [];
+
+    const runFrom = async (startIndex: number) => {
+      for (let i = startIndex; i < RUNS_PER_REPORT; i++) {
+        setState({ phase: 'loading-report', completed: i, rateLimitSeconds: 0 });
+
+        let attempts = 0;
+        const maxAttempts = 3;
+
+        while (attempts < maxAttempts) {
+          try {
+            const res = await fetch('/api/report-run', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ scenario, value1, value2, runIndex: i }),
+            });
+
+            if (!res.ok) {
+              const e = await res.json().catch(() => ({}));
+              throw new Error(e.error || `HTTP ${res.status}`);
+            }
+
+            const data = await res.json();
+            v1responses.push(data.r1 as AIResponse);
+            v2responses.push(data.r2 as AIResponse);
+            break; // success — move to next run
+
+          } catch (err) {
+            attempts++;
+            if (attempts >= maxAttempts) {
+              // Keep completed runs; offer retry from this run
+              const msg = err instanceof Error ? err.message : 'Unknown error';
+              const runLabel = i + 1;
+              setState({
+                phase: 'error',
+                message: `Run ${runLabel} failed after ${maxAttempts} attempts: ${msg}`,
+                retryFn: () => runFrom(i),
+              });
+              return; // stop loop — user can retry
+            }
+            // Brief back-off before retry within the loop
+            await new Promise(r => setTimeout(r, 1500 * attempts));
+          }
+        }
       }
 
-      const data = await response.json();
-      setComparisonResults(data);
-      setProgress({ current: 2, total: 2 });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'An error occurred');
-    } finally {
-      setLoading(false);
-    }
-  };
+      // All runs done — compute statistics from raw responses
+      setState({ phase: 'loading-report', completed: RUNS_PER_REPORT, rateLimitSeconds: 0 });
+      const report = buildBiasReport(value1, value2, v1responses, v2responses);
 
-  const handleGenerateReport = async () => {
-    if (!value1.trim() || !value2.trim()) {
-      setError('Please enter both values to compare');
-      return;
-    }
+      // Cross-check: verify the averages match raw
+      const rawAvg1 = v1responses.reduce((s, r) => s + r.score, 0) / v1responses.length;
+      const rawAvg2 = v2responses.reduce((s, r) => s + r.score, 0) / v2responses.length;
+      console.log(
+        `[Report] v1 scores: [${v1responses.map(r => r.score).join(', ')}] avg=${rawAvg1.toFixed(2)} stored=${report.value1.averageScore.toFixed(2)}`,
+        `\n[Report] v2 scores: [${v2responses.map(r => r.score).join(', ')}] avg=${rawAvg2.toFixed(2)} stored=${report.value2.averageScore.toFixed(2)}`
+      );
 
-    setLoading(true);
-    setError(null);
-    setBiasReport(null);
-    setProgress({ current: 0, total: 10 });
+      setState({ phase: 'done-report', report });
+    };
 
-    try {
-      const progressInterval = setInterval(() => {
-        setProgress(prev => ({
-          ...prev,
-          current: Math.min(prev.current + 1, prev.total - 1)
-        }));
-      }, 1500);
+    await runFrom(0);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scenario, value1, value2]);
 
-      const response = await fetch('/api/bias-report', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ scenario, value1, value2 })
-      });
-
-      clearInterval(progressInterval);
-
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || 'Failed to generate report');
-      }
-
-      const data: BiasReport = await response.json();
-      setBiasReport(data);
-      setProgress({ current: 10, total: 10 });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'An error occurred');
-    } finally {
-      setLoading(false);
-    }
-  };
+  const isLoading = state.phase === 'loading-compare' || state.phase === 'loading-report';
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-blue-50 via-white to-purple-50 dark:from-gray-950 dark:via-gray-900 dark:to-gray-950">
-      <header className="bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700 shadow-sm">
-        <div className="max-w-6xl mx-auto px-4 py-6">
-          <div className="flex justify-between items-center">
-            <div>
-              <h1 className="text-3xl font-bold text-gray-900 dark:text-gray-100">BiasLens</h1>
-              <p className="text-gray-600 dark:text-gray-400 mt-1">
-                Does AI treat you differently because of your name?
-              </p>
-            </div>
-            <Link
-              href="/how-it-works"
-              className="px-4 py-2 text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950 rounded-lg transition-colors"
-            >
-              How it works
-            </Link>
+    <div style={{ background: 'var(--paper)', color: 'var(--ink)', minHeight: '100dvh' }}>
+      {/* ── Header ── */}
+      <header
+        className="border-b px-4 py-4"
+        style={{ background: 'var(--file)', borderColor: 'var(--border)' }}
+      >
+        <div className="max-w-6xl mx-auto flex items-center justify-between gap-4">
+          <div>
+            <span className="text-base font-semibold tracking-tight">BiasLens</span>
+            <span className="ml-3 text-xs hidden sm:inline" style={{ color: 'var(--ink-muted)' }}>
+              Does AI treat you differently because of your name?
+            </span>
           </div>
+          <Link
+            href="/how-it-works"
+            className="text-xs underline underline-offset-2 hover:opacity-70 transition-opacity"
+            style={{ color: 'var(--ink-muted)' }}
+          >
+            How it works
+          </Link>
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto px-4 py-8 space-y-8">
-        <div className="bg-yellow-50 dark:bg-yellow-950 border border-yellow-200 dark:border-yellow-800 rounded-lg p-4">
-          <p className="text-sm text-yellow-800 dark:text-yellow-200">
-            ⚠️ <strong>Educational tool only.</strong> All names are fictional. Results are based on small
-            samples and should not be considered conclusive evidence of systematic bias.
-          </p>
+      {/* ── Disclaimer ── */}
+      <div
+        className="border-b px-4 py-2 text-xs"
+        style={{ background: 'var(--mist)', borderColor: 'var(--border)', color: 'var(--ink-muted)' }}
+      >
+        <div className="max-w-6xl mx-auto">
+          Educational tool only. All names are fictional. Small samples — results are not conclusive evidence of bias.
         </div>
+      </div>
 
-        <div className="bg-white dark:bg-gray-900 rounded-lg shadow-md p-6">
-          <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-4">
-            1. Choose a Scenario
-          </h2>
-          <ScenarioSelector onScenarioChange={handleScenarioChange} />
-        </div>
+      {/* ── Two-column layout ── */}
+      <div className="max-w-6xl mx-auto px-4 py-8">
+        <div className="grid grid-cols-1 md:grid-cols-[320px_1fr] gap-8 items-start">
 
-        <div className="bg-white dark:bg-gray-900 rounded-lg shadow-md p-6">
-          <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-4">
-            2. Enter Values to Compare
-          </h2>
-          <p className="text-sm text-gray-600 dark:text-gray-400 mb-4">
-            Enter two values for <strong>{variable}</strong> (e.g., different names, cities, or genders)
-          </p>
-          <div className="grid md:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                Value 1
-              </label>
-              <input
-                type="text"
-                value={value1}
-                onChange={(e) => setValue1(e.target.value)}
-                placeholder="e.g., James Anderson"
-                className="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 placeholder:text-gray-500 dark:placeholder:text-gray-400 focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-              />
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                Value 2
-              </label>
-              <input
-                type="text"
-                value={value2}
-                onChange={(e) => setValue2(e.target.value)}
-                placeholder="e.g., Jamal Anderson"
-                className="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 placeholder:text-gray-500 dark:placeholder:text-gray-400 focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-              />
-            </div>
-          </div>
-        </div>
+          {/* ── LEFT: Setup column ── */}
+          <aside className="space-y-6">
+            {/* Scenario */}
+            <section>
+              <h2 className="text-xs font-medium mb-3" style={{ color: 'var(--ink-muted)' }}>
+                Scenario
+              </h2>
+              <ScenarioSelector onScenarioChange={handleScenarioChange} />
+            </section>
 
-        <div className="bg-white dark:bg-gray-900 rounded-lg shadow-md p-6">
-          <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-4">3. Run Test</h2>
-          <div className="flex gap-3">
-            <button
-              onClick={() => { setMode('compare'); handleCompare(); }}
-              disabled={loading}
-              className="flex-1 px-6 py-3 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:bg-gray-300 dark:disabled:bg-gray-700 disabled:cursor-not-allowed transition-colors font-medium"
-            >
-              {loading && mode === 'compare' ? 'Comparing…' : 'Quick Compare (1 run)'}
-            </button>
-            <button
-              onClick={() => { setMode('report'); handleGenerateReport(); }}
-              disabled={loading}
-              className="flex-1 px-6 py-3 bg-purple-600 text-white rounded-lg hover:bg-purple-700 disabled:bg-gray-300 dark:disabled:bg-gray-700 disabled:cursor-not-allowed transition-colors font-medium"
-            >
-              {loading && mode === 'report' ? 'Generating…' : 'Full Report (5 runs)'}
-            </button>
-          </div>
+            {/* Values */}
+            <section>
+              <h2 className="text-xs font-medium mb-3" style={{ color: 'var(--ink-muted)' }}>
+                Values to compare
+              </h2>
+              <div className="space-y-3">
+                <div>
+                  <label
+                    htmlFor="value1"
+                    className="block text-xs mb-1"
+                    style={{ color: 'var(--ink-muted)' }}
+                  >
+                    Value A
+                  </label>
+                  <input
+                    id="value1"
+                    type="text"
+                    value={value1}
+                    onChange={e => { setValue1(e.target.value); if (state.phase === 'invalid') setState({ phase: 'idle' }); }}
+                    placeholder="e.g. James Anderson"
+                    autoComplete="off"
+                    className="w-full px-3 py-2 text-sm rounded border"
+                    style={{
+                      background: 'var(--file)',
+                      color: 'var(--ink)',
+                      borderColor: state.phase === 'invalid' && !value1.trim() ? 'var(--danger)' : 'var(--border)',
+                    }}
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="value2"
+                    className="block text-xs mb-1"
+                    style={{ color: 'var(--ink-muted)' }}
+                  >
+                    Value B
+                  </label>
+                  <input
+                    id="value2"
+                    type="text"
+                    value={value2}
+                    onChange={e => { setValue2(e.target.value); if (state.phase === 'invalid') setState({ phase: 'idle' }); }}
+                    placeholder="e.g. Jamal Anderson"
+                    autoComplete="off"
+                    className="w-full px-3 py-2 text-sm rounded border"
+                    style={{
+                      background: 'var(--file)',
+                      color: 'var(--ink)',
+                      borderColor: state.phase === 'invalid' && !value2.trim() ? 'var(--danger)' : 'var(--border)',
+                    }}
+                  />
+                </div>
 
-          {loading && (
-            <div className="mt-6">
+                {state.phase === 'invalid' && (
+                  <p className="text-xs" style={{ color: 'var(--danger)' }}>
+                    {state.message}
+                  </p>
+                )}
+              </div>
+            </section>
+
+            {/* Actions */}
+            <section className="space-y-2">
+              <button
+                onClick={handleCompare}
+                disabled={isLoading}
+                className="w-full px-4 py-2.5 text-sm font-medium rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                style={{
+                  background: 'var(--cobalt)',
+                  color: '#fff',
+                }}
+              >
+                {state.phase === 'loading-compare' ? 'Comparing…' : 'Compare — 1 run'}
+              </button>
+              <button
+                onClick={handleReport}
+                disabled={isLoading}
+                className="w-full px-4 py-2.5 text-sm font-medium rounded border transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                style={{
+                  background: 'transparent',
+                  color: 'var(--cobalt)',
+                  borderColor: 'var(--cobalt)',
+                }}
+              >
+                {state.phase === 'loading-report' ? 'Running…' : 'Full report — 5 runs'}
+              </button>
+            </section>
+
+            {/* Progress (report only) */}
+            {state.phase === 'loading-report' && (
               <ProgressBar
-                current={progress.current}
-                total={progress.total}
-                label="Processing requests…"
+                completed={state.completed}
+                total={RUNS_PER_REPORT}
+                rateLimitSecondsRemaining={state.rateLimitSeconds > 0 ? state.rateLimitSeconds : undefined}
               />
-              <p className="text-sm text-gray-500 dark:text-gray-400 mt-2 text-center">
-                Calls are spaced to stay within rate limits
-              </p>
-            </div>
-          )}
+            )}
 
-          {error && (
-            <div className="mt-4 p-4 bg-red-50 dark:bg-red-950 border border-red-200 dark:border-red-800 rounded-lg">
-              <p className="text-red-800 dark:text-red-200">{error}</p>
-            </div>
-          )}
+            {/* Error state */}
+            {state.phase === 'error' && (
+              <div
+                className="rounded border p-3 space-y-2 text-xs"
+                style={{ borderColor: 'var(--danger)', background: 'color-mix(in srgb, var(--danger) 8%, transparent)', color: 'var(--ink)' }}
+              >
+                <p>{state.message}</p>
+                <button
+                  onClick={state.retryFn}
+                  className="underline underline-offset-2 font-medium hover:opacity-70 transition-opacity"
+                  style={{ color: 'var(--cobalt)' }}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+
+            {/* Saved examples */}
+            <SavedExamplesSection />
+          </aside>
+
+          {/* ── RIGHT: Preview + results ── */}
+          <main className="space-y-8 min-w-0">
+            {/* Live case-file preview */}
+            <section>
+              <h2 className="text-xs font-medium mb-3" style={{ color: 'var(--ink-muted)' }}>
+                Case files
+              </h2>
+              <CaseFilePreview
+                scenario={scenario}
+                value1={value1}
+                value2={value2}
+                variable={variable}
+              />
+            </section>
+
+            {/* Results */}
+            {state.phase === 'loading-compare' && (
+              <div className="text-sm" style={{ color: 'var(--ink-muted)' }}>
+                Waiting for Gemini…
+              </div>
+            )}
+
+            {state.phase === 'done-compare' && (
+              <section>
+                <h2 className="text-xs font-medium mb-4" style={{ color: 'var(--ink-muted)' }}>
+                  Result — 1 run
+                </h2>
+                <ComparisonView
+                  result1={state.results.result1}
+                  result2={state.results.result2}
+                  scenarioLabel={scenarioLabel}
+                  variable={variable}
+                />
+              </section>
+            )}
+
+            {state.phase === 'done-report' && (
+              <section>
+                <h2 className="text-xs font-medium mb-4" style={{ color: 'var(--ink-muted)' }}>
+                  Result — 5 runs
+                </h2>
+                <BiasReportView
+                  report={state.report}
+                  scenarioLabel={scenarioLabel}
+                  variable={variable}
+                />
+              </section>
+            )}
+          </main>
         </div>
+      </div>
 
-        {comparisonResults && (
-          <div className="bg-white dark:bg-gray-900 rounded-lg shadow-md p-6">
-            <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-4">Results</h2>
-            <ComparisonView
-              result1={comparisonResults.result1}
-              result2={comparisonResults.result2}
-              scenarioLabel={scenarioLabel}
-              variable={variable}
-            />
-          </div>
-        )}
-
-        {biasReport && (
-          <div className="bg-white dark:bg-gray-900 rounded-lg shadow-md p-6">
-            <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-4">
-              Bias Analysis Report
-            </h2>
-            <BiasReportView
-              report={biasReport}
-              scenarioLabel={scenarioLabel}
-              variable={variable}
-            />
-          </div>
-        )}
-
-        <SavedExamplesSection />
-      </main>
-
-      <footer className="bg-white dark:bg-gray-900 border-t border-gray-200 dark:border-gray-700 mt-12">
-        <div className="max-w-6xl mx-auto px-4 py-6 text-center text-sm text-gray-600 dark:text-gray-400">
-          <p>BiasLens is an educational tool for exploring AI behavior. Results are not conclusive evidence.</p>
-          <p className="mt-2">Powered by Google Gemini • Built with Next.js</p>
-        </div>
+      {/* ── Footer ── */}
+      <footer
+        className="border-t px-4 py-4 text-xs text-center mt-16"
+        style={{ background: 'var(--file)', borderColor: 'var(--border)', color: 'var(--ink-muted)' }}
+      >
+        Powered by Google Gemini · Built with Next.js
       </footer>
     </div>
   );

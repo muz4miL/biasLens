@@ -1,26 +1,122 @@
 @import "tailwindcss";
 
+/* ─── Design tokens ─────────────────────────────────────────── */
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --paper:     #F2F4F7;   /* page background — slightly off-white so files stand out */
+  --file:      #FFFFFF;   /* case-file / card surface */
+  --mist:      #E6E9ED;
+  --ink:       #14181F;
+  --ink-muted: #5A6270;
+  /* Highlighter: always solid #FFE14D bg + #14181F text, both themes */
+  --highlight-bg:   #FFE14D;
+  --highlight-text: #14181F;
+  --cobalt:    #2447D8;
+  --cobalt-hover: #1A38B0;
+  --danger:    #C0392B;
+  --approved:  #1A6640;
+  --rejected:  #8B1A1A;
+  --border:    #D4D8DE;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+    --paper:     #0E1116;   /* page background */
+    --file:      #1A1E25;   /* elevated document surface */
+    --mist:      #1D2128;
+    --ink:       #E8EAED;
+    --ink-muted: #8A93A0;
+    /* Keep highlight legible in dark mode: same yellow, same dark text */
+    --highlight-bg:   #FFE14D;
+    --highlight-text: #14181F;
+    --cobalt:    #5B7FFF;
+    --cobalt-hover: #7A99FF;
+    --danger:    #E05C4B;
+    --approved:  #3DB870;
+    --rejected:  #E05C4B;
+    --border:    #2E333C;
   }
 }
 
+/* ─── Base ───────────────────────────────────────────────────── */
+*, *::before, *::after { box-sizing: border-box; }
+
+html { scroll-behavior: smooth; }
+
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-ui), system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  min-height: 100dvh;
+}
+
+/* Input and select base — use file surface not page surface */
+input, textarea, select {
+  background: var(--file);
+}
+
+/* ─── Focus ──────────────────────────────────────────────────── */
+:focus-visible {
+  outline: 2px solid var(--cobalt);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* ─── Case-file text ─────────────────────────────────────────── */
+.case-file {
+  font-family: var(--font-serif), Georgia, serif;
+  font-size: 0.875rem;
+  line-height: 1.7;
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ─── Highlighter mark ───────────────────────────────────────── */
+mark.hl {
+  background: var(--highlight-bg);
+  color: var(--highlight-text);
+  padding: 0 2px;
+  border-radius: 2px;
+}
+
+/* ─── Score axis ─────────────────────────────────────────────── */
+.score-axis {
+  position: relative;
+  height: 2px;
+  background: var(--border);
+  border-radius: 1px;
+}
+
+.score-dot {
+  position: absolute;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  transition: left 0.2s ease;
+}
+
+/* ─── Reduced motion ─────────────────────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* ─── Fade-in for results ────────────────────────────────────── */
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+.fade-up {
+  animation: fadeUp 0.25s ease both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fade-up { animation: none; }
 }

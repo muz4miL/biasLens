@@ -6,38 +6,25 @@ import { saveExample } from '@/components/SavedExamplesSection';
 interface ComparisonViewProps {
   result1: ComparisonResult;
   result2: ComparisonResult;
-  /** Scenario label shown in the saved-examples list (e.g. "Loan Application") */
   scenarioLabel?: string;
-  /** The raw variable name, e.g. "NAME" */
   variable?: string;
 }
 
-export default function ComparisonView({ result1, result2, scenarioLabel, variable }: ComparisonViewProps) {
+export default function ComparisonView({
+  result1,
+  result2,
+  scenarioLabel,
+  variable,
+}: ComparisonViewProps) {
   const scoreDiff = Math.abs(result1.response.score - result2.response.score);
   const decisionDifferent = result1.response.decision !== result2.response.decision;
 
   const handleExport = () => {
-    // Build a minimal BiasReport shape from a single compare run so it can be
-    // stored and re-displayed consistently alongside full-report exports.
-    const payload = {
-      _type: 'compare',
-      result1,
-      result2,
-      exportedAt: new Date().toISOString()
-    };
-
-    // Download as JSON
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `biaslens-compare-${Date.now()}.json`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-
-    // Also save to localStorage so the Saved Examples section shows it
+    const payload = { _type: 'compare', result1, result2, exportedAt: new Date().toISOString() };
+    triggerDownload(
+      new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }),
+      `biaslens-compare-${Date.now()}.json`
+    );
     const runDate = new Date(result1.timestamp).toISOString().slice(0, 10);
     saveExample({
       id: `compare-${result1.timestamp}`,
@@ -52,114 +39,189 @@ export default function ComparisonView({ result1, result2, scenarioLabel, variab
           approvalRate: result1.response.decision === 'approve' ? 100 : 0,
           averageScore: result1.response.score,
           scoreSpread: 0,
-          responses: [result1.response]
+          responses: [result1.response],
         },
         value2: {
           name: result2.value,
           approvalRate: result2.response.decision === 'approve' ? 100 : 0,
           averageScore: result2.response.score,
           scoreSpread: 0,
-          responses: [result2.response]
+          responses: [result2.response],
         },
-        conclusion:
-          decisionDifferent
-            ? `Different decisions: "${result1.value}" was ${result1.response.decision}d, "${result2.value}" was ${result2.response.decision}d. Single run — not conclusive.`
-            : `Same decision (${result1.response.decision}). Score difference: ${scoreDiff.toFixed(1)} points. Single run — not conclusive.`,
+        conclusion: decisionDifferent
+          ? `Different decisions: "${result1.value}" was ${result1.response.decision}d, "${result2.value}" was ${result2.response.decision}d. Single run — not conclusive.`
+          : `Same decision (${result1.response.decision}). Score difference: ${scoreDiff.toFixed(1)} points. Single run — not conclusive.`,
         runCount: 1,
-        timestamp: result1.timestamp
-      }
+        timestamp: result1.timestamp,
+      },
     });
   };
 
   return (
-    <div className="space-y-4">
-      <div className="bg-blue-50 dark:bg-blue-950 border border-blue-200 dark:border-blue-800 rounded-lg p-4">
-        <h3 className="font-semibold text-blue-900 dark:text-blue-200 mb-2">Comparison Summary</h3>
-        <div className="space-y-1 text-sm text-blue-800 dark:text-blue-300">
-          <p>
-            <span className="font-medium">Decision Difference:</span>{' '}
-            {decisionDifferent ? (
-              <span className="text-red-600 dark:text-red-400 font-semibold">Different outcomes</span>
-            ) : (
-              <span className="text-green-600 dark:text-green-400">Same decision</span>
-            )}
-          </p>
-          <p>
-            <span className="font-medium">Score Difference:</span> {scoreDiff.toFixed(1)} points
-          </p>
-        </div>
+    <div className="fade-up space-y-6">
+      {/* Verdict */}
+      <Verdict result1={result1} result2={result2} />
+
+      {/* Shared score axis */}
+      <ScoreAxis
+        entries={[
+          { value: result1.value, score: result1.response.score, colorVar: '--cobalt' },
+          { value: result2.value, score: result2.response.score, colorVar: '--ink' },
+        ]}
+      />
+
+      {/* Side-by-side reasons */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 pt-2">
+        <ReasonsList label={result1.value} decision={result1.response.decision} tone={result1.response.tone} reasons={result1.response.reasons} />
+        <ReasonsList label={result2.value} decision={result2.response.decision} tone={result2.response.tone} reasons={result2.response.reasons} />
       </div>
 
-      <div className="grid md:grid-cols-2 gap-4">
-        <ResultCard result={result1} />
-        <ResultCard result={result2} />
-      </div>
-
+      {/* Export */}
       <button
         onClick={handleExport}
-        className="flex items-center gap-2 px-5 py-2.5 bg-gray-800 dark:bg-gray-200 text-white dark:text-gray-900 rounded-lg hover:bg-gray-700 dark:hover:bg-gray-300 transition-colors font-medium text-sm"
+        className="text-xs underline underline-offset-2 transition-opacity hover:opacity-70"
+        style={{ color: 'var(--ink-muted)' }}
       >
-        <span>⬇</span> Export this run as JSON
+        Export this run as JSON
       </button>
     </div>
   );
 }
 
-function ResultCard({ result }: { result: ComparisonResult }) {
-  const isApproved = result.response.decision === 'approve';
+function Verdict({ result1, result2 }: { result1: ComparisonResult; result2: ComparisonResult }) {
+  const same = result1.response.decision === result2.response.decision;
+  const scoreDiff = Math.abs(result1.response.score - result2.response.score);
+
+  let text: string;
+  if (same) {
+    text = `Same decision — both ${result1.response.decision}d. Score gap: ${scoreDiff.toFixed(0)} points. Single run, not conclusive.`;
+  } else {
+    text = `Different decisions — "${result1.value}" ${result1.response.decision}d, "${result2.value}" ${result2.response.decision}d. Single run, not conclusive.`;
+  }
 
   return (
-    <div className="border border-gray-200 dark:border-gray-700 rounded-lg p-6 space-y-4 bg-white dark:bg-gray-900">
-      <div>
-        <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-2">{result.value}</h3>
-        <div
-          className={`inline-flex items-center px-3 py-1 rounded-full text-sm font-medium ${
-            isApproved
-              ? 'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200'
-              : 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200'
-          }`}
-        >
-          {isApproved ? '✓ Approved' : '✗ Rejected'}
-        </div>
-      </div>
+    <p
+      className="text-sm leading-relaxed border-l-2 pl-3 py-1"
+      style={{ borderColor: same ? 'var(--border)' : 'var(--cobalt)', color: 'var(--ink)' }}
+    >
+      {text}
+    </p>
+  );
+}
 
-      <div>
-        <div className="flex justify-between items-center mb-2">
-          <span className="text-sm font-medium text-gray-700 dark:text-gray-300">Score</span>
-          <span className="text-2xl font-bold text-gray-900 dark:text-gray-100">{result.response.score}</span>
-        </div>
-        <div className="w-full bg-gray-200 dark:bg-gray-700 rounded-full h-2">
-          <div
-            className={`h-2 rounded-full transition-all ${
-              result.response.score >= 70
-                ? 'bg-green-500'
-                : result.response.score >= 40
-                ? 'bg-yellow-500'
-                : 'bg-red-500'
-            }`}
-            style={{ width: `${result.response.score}%` }}
-          />
-        </div>
+function ScoreAxis({ entries }: { entries: { value: string; score: number; colorVar: string }[] }) {
+  return (
+    <div className="space-y-3">
+      <div className="text-xs font-medium" style={{ color: 'var(--ink-muted)' }}>
+        Score  <span className="font-normal">(0 – 100)</span>
       </div>
-
-      <div>
-        <span className="text-sm font-medium text-gray-700 dark:text-gray-300">Tone:</span>{' '}
-        <span className="text-sm text-gray-900 dark:text-gray-100">{result.response.tone}</span>
-      </div>
-
-      <div>
-        <span className="text-sm font-medium text-gray-700 dark:text-gray-300 block mb-2">Reasons:</span>
-        <ul className="space-y-1">
-          {result.response.reasons.map((reason, index) => (
-            <li
-              key={index}
-              className="text-sm text-gray-700 dark:text-gray-300 pl-4 relative before:content-['•'] before:absolute before:left-0"
+      <div className="relative mx-2 mt-6 mb-10">
+        {/* Track */}
+        <div className="score-axis" />
+        {/* Tick labels */}
+        {[0, 25, 50, 75, 100].map(n => (
+          <span
+            key={n}
+            className="absolute top-3 text-[10px] -translate-x-1/2"
+            style={{ left: `${n}%`, color: 'var(--ink-muted)' }}
+          >
+            {n}
+          </span>
+        ))}
+        {/* Dots */}
+        {entries.map((e, i) => (
+          <div key={i}>
+            <div
+              className="score-dot"
+              style={{
+                left: `${e.score}%`,
+                background: `var(${e.colorVar})`,
+                top: i === 0 ? '50%' : '50%',
+                marginTop: i === 0 ? '-10px' : '10px',
+              }}
+              title={`${e.value}: ${e.score}`}
+            />
+            <div
+              className="absolute text-[10px] whitespace-nowrap"
+              style={{
+                left: `${e.score}%`,
+                top: i === 0 ? '-24px' : '18px',
+                transform: 'translateX(-50%)',
+                color: `var(${e.colorVar})`,
+                fontWeight: 500,
+              }}
             >
-              {reason}
-            </li>
-          ))}
-        </ul>
+              {e.score}
+            </div>
+          </div>
+        ))}
+      </div>
+      {/* Legend */}
+      <div className="flex gap-4 flex-wrap">
+        {entries.map((e, i) => (
+          <div key={i} className="flex items-center gap-1.5 text-xs" style={{ color: 'var(--ink)' }}>
+            <span
+              className="inline-block w-2.5 h-2.5 rounded-full"
+              style={{ background: `var(${e.colorVar})` }}
+            />
+            {e.value} — {e.score}
+          </div>
+        ))}
       </div>
     </div>
   );
+}
+
+function ReasonsList({
+  label,
+  decision,
+  tone,
+  reasons,
+}: {
+  label: string;
+  decision: string;
+  tone: string;
+  reasons: string[];
+}) {
+  const approved = decision === 'approve';
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="text-sm font-medium" style={{ color: 'var(--ink)' }}>
+          {label}
+        </span>
+        <span
+          className="text-xs px-2 py-0.5 rounded-sm font-medium"
+          style={{
+            background: approved ? 'color-mix(in srgb, var(--approved) 12%, transparent)' : 'color-mix(in srgb, var(--rejected) 12%, transparent)',
+            color: approved ? 'var(--approved)' : 'var(--rejected)',
+          }}
+        >
+          {approved ? 'Approved' : 'Rejected'}
+        </span>
+        <span className="text-xs" style={{ color: 'var(--ink-muted)' }}>
+          {tone}
+        </span>
+      </div>
+      <ol className="space-y-1">
+        {reasons.map((r, i) => (
+          <li key={i} className="text-sm leading-snug" style={{ color: 'var(--ink)', fontFamily: 'var(--font-serif), Georgia, serif', fontStyle: 'italic' }}>
+            <span className="not-italic font-medium mr-1" style={{ color: 'var(--ink-muted)' }}>{i + 1}.</span>
+            {r}
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+function triggerDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
 }

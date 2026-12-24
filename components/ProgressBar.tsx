@@ -1,27 +1,53 @@
 'use client';
 
 interface ProgressBarProps {
-  current: number;
+  /** Completed runs (each = one pair of Gemini calls) */
+  completed: number;
+  /** Total runs for this job */
   total: number;
-  label?: string;
+  /**
+   * If the server is rate-limited, pass the remaining wait in seconds.
+   * Only set this from a real server response — never estimate or fake it.
+   */
+  rateLimitSecondsRemaining?: number;
 }
 
-export default function ProgressBar({ current, total, label }: ProgressBarProps) {
-  const percentage = (current / total) * 100;
+export default function ProgressBar({
+  completed,
+  total,
+  rateLimitSecondsRemaining,
+}: ProgressBarProps) {
+  const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
+  const waiting = typeof rateLimitSecondsRemaining === 'number' && rateLimitSecondsRemaining > 0;
 
   return (
-    <div className="w-full">
-      {label && (
-        <div className="flex justify-between text-sm text-gray-600 mb-2">
-          <span>{label}</span>
-          <span>{current} / {total}</span>
-        </div>
-      )}
-      <div className="w-full bg-gray-200 rounded-full h-3 overflow-hidden">
+    <div className="space-y-2">
+      {/* Bar */}
+      <div
+        role="progressbar"
+        aria-valuenow={pct}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-label={`${completed} of ${total} runs complete`}
+        className="w-full h-0.5 rounded-none overflow-hidden"
+        style={{ background: 'var(--border)' }}
+      >
         <div
-          className="bg-blue-600 h-3 rounded-full transition-all duration-300 ease-out"
-          style={{ width: `${percentage}%` }}
+          className="h-full transition-[width] duration-500 ease-out"
+          style={{ width: `${pct}%`, background: 'var(--cobalt)' }}
         />
+      </div>
+
+      {/* Status line */}
+      <div className="flex justify-between items-center text-xs" style={{ color: 'var(--ink-muted)' }}>
+        <span>
+          {waiting
+            ? `Rate limit — continuing in ${rateLimitSecondsRemaining}s`
+            : completed < total
+            ? `Run ${completed + 1} of ${total}…`
+            : `${total} runs complete`}
+        </span>
+        <span>{pct}%</span>
       </div>
     </div>
   );
